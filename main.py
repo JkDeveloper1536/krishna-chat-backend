@@ -1,8 +1,9 @@
 from fastapi import FastAPI, WebSocket
-from fastapi.middleware.cors import CORSMiddleware  # Add for frontend cross-origin WS
-import openai
+from fastapi.middleware.cors import CORSMiddleware
+from openai import OpenAI  # Explicit import for client
 import os
 from dotenv import load_dotenv
+import logging  # For Render logs
 
 # Load environment variables
 load_dotenv()
@@ -10,19 +11,20 @@ load_dotenv()
 # Initialize FastAPI app
 app = FastAPI()
 
-# Add CORS to allow Vercel frontend (adjust origins as needed)
+# CORS for Vercel/frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # For dev; restrict to your Vercel URL in prod
+    allow_origins=["*"],  # Tighten to your Vercel URL in prod, e.g., ["https://your-app.vercel.app"]
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Your OpenAI key from .env
-openai.api_key = os.getenv("OPENAI_API_KEY")
+# Logging setup (visible in Render dashboard)
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-# Conversation memory (per-session; in prod, use DB for multi-user)
+# Conversation memory (global for simplicity; use per-session DB in prod)
 conversation = [
     {
         "role": "system",
@@ -40,21 +42,46 @@ conversation = [
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
-    while True:
-        user_msg = await websocket.receive_text()
-        conversation.append({"role": "user", "content": user_msg})
+    logger.info("New WebSocket connection opened")
+    
+    # Create explicit OpenAI client per connection (avoids global init issues)
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        await websocket.send_text("Error: OpenAI API key not configured 😔")
+        await websocket.close(code=1008, reason="Missing API key")
+        return
+    
+    client = OpenAI(api_key=api_key)
+    
+    try:
+        while True:
+            user_msg = await websocket.receive_text()
+            logger.info(f"User message: {user_msg[:50]}...")
+            conversation.append({"role": "user", "content": user_msg})
 
-        response = openai.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=conversation
-        )
+            response = client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=conversation
+            )
 
-        reply = response.choices[0].message.content.strip()
-        conversation.append({"role": "assistant", "content": reply})
+            reply = response.choices[0].message.content.strip()
+            conversation.append({"role": "assistant", "content": reply})
+            await websocket.send_text(reply)
+            logger.info(f"Sent reply (length: {len(reply)})")
+            
+    except Exception as e:
+        logger.error(f"WebSocket error: {str(e)}")
+        await websocket.send_text(f"Oops, something went wrong 🌸: {str(e)}")
+        await websocket.close(code=1011, reason=str(e))
+    finally:
+        logger.info("WebSocket connection closed")
 
-        await websocket.send_text(reply)
-
-# Optional: Health check endpoint
+# Health check (test at /health)
 @app.get("/health")
 async def health():
-    return {"status": "healthy"}
+    api_key = os.getenv("OPENAI_API_KEY")
+    return {
+        "status": "healthy",
+        "openai_key_set": bool(api_key),
+        "ws_endpoint": "/ws"
+    }
